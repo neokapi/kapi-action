@@ -74,7 +74,9 @@ jobs:
       # parkedScopes), and kapi 1.2 named the content-memory count tmExact.
       # The harness runs the plan step on each, and on a plan whose counts
       # carry names the action does not know, and checks the outputs, the job
-      # summary and the PR comment; then it runs the up step on result records.
+      # summary and the PR comment; then it runs the up step on result records,
+      # including a run still going when the watch ended, unwritten
+      # translations, and values that try to inject workflow commands.
       - name: Run the plan harness
         run: |
           yq --version

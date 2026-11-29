@@ -47,12 +47,13 @@ jobs:
 
 ### Outcomes
 
-A `kapi up` run ends in one of three states, and the Action treats them differently:
+A `kapi up` run ends in one of these states, and the Action treats them differently:
 
 | Run state | What it means | What the Action does |
 |---|---|---|
 | **converged** | Every gated scope cleared its ship gate — the project is up to date | Reports the produced translations (`has-changes`, `changed-files`) for your delivery step |
 | **parked** | Work remains that the loop could not carry to the gate (a failing check, an unreachable gate) | Reports what it *did* catch up, and annotates the run with the parked locales. This is normal pending work, not a failure |
+| **still running** | On a server-connected project, kapi stopped watching the server run before it ended: at its `--timeout` (15 minutes by default), or when the event stream was lost. The run goes on at the server | Reports what had landed by the pull, as `outcome: still_running`, and annotates the run with the stage it was in. The run did not park, so `fail-on-parked` does not fail it |
 | **failed / canceled** | The run broke (a provider outage, a server error, a cancel) | `kapi up` exits non-zero, the step fails, **`has-changes` never reports** — a broken run must not hand your delivery step partial work |
 
 Parked is the interesting one: partial progress is real progress, so the default is to report it and warn rather than throw it away. To block instead:
@@ -62,6 +63,18 @@ Parked is the interesting one: partial progress is real progress, so the default
   with:
     fail-on-parked: "true"
 ```
+
+A run that is still going is a third case. The next scheduled run picks up what it writes. To fail the step instead, so that a delivery never holds part of a run:
+
+```yaml
+- uses: neokapi/kapi-action@v1
+  with:
+    fail-on-still-running: "true"
+```
+
+On a server-connected project, kapi also lists the translations the pull could not write into their files. Every other translation was written. The job summary shows how many there were and the first 50, and the `unwritten-count` output holds the count.
+
+The run id, stage, file names, block names and reasons in these reports come from the server. The Action replaces each control character and backtick in them with a space and keeps the first 200 characters, so a value cannot add a line to an output or the log, or start a workflow command.
 
 ### How the loop works
 
@@ -88,7 +101,7 @@ flowchart LR
 
 **Parked work is the review queue, not an error.** What the machine couldn't decide waits for a person: review the wording, approve or fix it, and the approval is recorded in the project's context (with `kapi apply` or the Review page of Kapi Desktop), or the connected server records it. Push it with `kapi context push`, and a run with `context-sync` takes it in. Approvals raise the `established` coverage the ship gate measures, so the next run and the next gate see them. `kapi check --ship` (see [Gate pull requests](#gate-pull-requests-on-content-quality)) is what enforces the bar at release time.
 
-The kapi up report (outcome, passes, parked locales) is always written to the job summary. Under the hood the Action runs `kapi up --json`, an NDJSON stream — one convergence event per line, closed by a single `{"type":"result", ...}` record. That record is the contract; the events are the log. It becomes the `outcome`, `passes`, and `parked-locales` outputs.
+The kapi up report (outcome, passes, parked locales, unwritten translations, and the stage of a run that is still going) is always written to the job summary. Under the hood the Action runs `kapi up --json`, an NDJSON stream: one convergence event per line, closed by a single `{"type":"result", ...}` record. That record is the contract; the events are the log. It becomes the `outcome`, `passes`, `parked-locales`, `stage` and `unwritten-count` outputs.
 
 ### Delivering the changes
 
@@ -206,7 +219,7 @@ The Action reads the cause from the report kapi printed, in whichever format `ar
 
 ### Run any other kapi command
 
-`command` takes any kapi subcommand — the Action stays a general runner. The loop outputs (`outcome`, `passes`, `parked-locales`) are only populated for `up`.
+`command` takes any kapi subcommand, so the Action stays a general runner. The loop outputs (`outcome`, `passes`, `parked-locales`, `stage`, `unwritten-count`) are only populated for `up`.
 
 ```yaml
 - uses: neokapi/kapi-action@v1
@@ -307,6 +320,7 @@ Cache nothing else of kapi's state. The project store holds the targets a run pr
 | `project` | | Path to the `kapi.yaml` recipe (`-p` flag) |
 | `plan` | `false` | With `command: up`: a dry run reporting pending work, content-memory leverage and a token estimate; no writes, no provider calls |
 | `fail-on-parked` | `false` | With `command: up`, fail the workflow when the run parks instead of reporting partial progress |
+| `fail-on-still-running` | `false` | With `command: up`, fail the workflow when kapi stopped watching the server run before it ended, instead of reporting what had landed |
 | `pr-comment` | `false` | Sticky report comment on pull-request events, including for a failed gate or a check that did not run |
 | `token` | `${{ github.token }}` | Token for the sticky PR comment |
 | `paths` | | Space-separated paths to scan for changes (whole working tree if empty) |
@@ -317,9 +331,11 @@ Cache nothing else of kapi's state. The project store holds the targets a run pr
 | Output | Description |
 |---|---|
 | `status` | `success`, `no-changes`, or `failed` (with `command: check`: a failed gate or a check that did not run) |
-| `outcome` | With `command: up`: `converged` or `parked` (a failed run fails the step, so it never reaches an output) |
+| `outcome` | With `command: up`: `converged`, `parked`, or `still_running` (a failed run fails the step, so it never reaches an output) |
 | `passes` | With `command: up`: how many reconciliation passes the run took |
 | `parked-locales` | With `command: up`: comma-separated locales still short of their gate, each percent-encoded (a locale tag reads as itself) |
+| `stage` | With `command: up`, when `outcome` is `still_running`: the loop stage the run was in, such as `ai_translate` (empty when kapi named none) |
+| `unwritten-count` | With `command: up`: how many translations the pull could not write into their files |
 | `gate` | With `command: check`: `pass` or `fail` (empty when the check did not run or errored) |
 | `result` | With `command: check`: `passed` (exit 0), `failed` (exit 3), `did_not_run` (exit 4), or `error` (any other exit code) |
 | `did-not-run-cause` | With `command: check`, when `result` is `did_not_run`: `checker_invalid`, `nothing_to_check`, `content_not_checked`, or `unknown` |
