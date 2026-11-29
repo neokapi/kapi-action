@@ -1,0 +1,2 @@
+{"type":"watch_ended","id":"r2","reason":"stream_error","stage":"settle_source","detail":"event stream closed"}
+{"type":"result","flow":"default","passes":0,"converged":false,"locales":[],"run":{"id":"r2","state":"running","passes":0},"watch":{"complete":false,"reason":"stream_error"}}

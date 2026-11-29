@@ -33,6 +33,16 @@ inputs:
       annotate the rest.
     required: false
     default: "false"
+  fail-on-still-running:
+    description: >-
+      With `command: up` on a server-connected project, fail the workflow when
+      kapi stopped watching the server run before it ended (at its `--timeout`,
+      or when the event stream was lost). Such a run goes on at the server and
+      did not park, so `fail-on-parked` does not apply to it. By default the
+      step delivers what had landed by the pull and annotates the run with its
+      stage.
+    required: false
+    default: "false"
   pr-comment:
     description: >-
       On pull-request events, post one sticky comment with the report (plan,
@@ -64,8 +74,17 @@ outputs:
     description: "Run result: success, no-changes, or failed (with `command: check`: a failed gate or a check that did not run)"
     value: ${{ steps.set-outputs.outputs.status }}
   outcome:
-    description: "With `command: up`: `converged` or `parked` (empty for other commands)"
+    description: >-
+      With `command: up`: `converged`, `parked`, or `still_running` when kapi
+      stopped watching the server run before it ended (empty for other
+      commands)
     value: ${{ steps.run-kapi.outputs.outcome }}
+  stage:
+    description: "With `command: up`, when `outcome` is `still_running`: the loop stage the run was in, such as `ai_translate` (empty when kapi did not name one)"
+    value: ${{ steps.run-kapi.outputs.stage }}
+  unwritten-count:
+    description: "With `command: up`: how many translations the pull could not write into their files (0 when there were none)"
+    value: ${{ steps.run-kapi.outputs.unwritten-count }}
   passes:
     description: "With `command: up`: how many reconciliation passes the run took"
     value: ${{ steps.run-kapi.outputs.passes }}
@@ -133,6 +152,7 @@ runs:
         PROJECT: ${{ inputs.project }}
         PLAN: ${{ inputs.plan }}
         FAIL_ON_PARKED: ${{ inputs.fail-on-parked }}
+        FAIL_ON_STILL_RUNNING: ${{ inputs.fail-on-still-running }}
       run: |
         set -euo pipefail
         cmd=(kapi "$COMMAND")
@@ -354,21 +374,82 @@ runs:
         [ -n "$STREAM" ] || exit 0
 
         RESULT="$(jq -c 'select(.type == "result")' "$STREAM" | tail -n 1)"
+        # kapi writes a watch_ended record when it stops watching a server run,
+        # before the pull, so a stream that never reaches a result still says
+        # why the watch ended.
+        WATCH_ENDED="$(jq -c 'select(.type == "watch_ended")' "$STREAM" | tail -n 1)"
+
+        # Every string below comes from the server or the project: a run id, a
+        # stage, a file, a block name, a reason. Each is read as one bounded
+        # piece with no control character and no backtick, so it cannot add a
+        # line to $GITHUB_OUTPUT or the log (where a line that starts with ::
+        # is a workflow command), or close a code span in the summary.
+        JQ_SAFE='
+          def plain(n): tostring | gsub("[[:cntrl:]`]"; " ") | .[0:n];
+          def plain: plain(200);
+          def field(f): [f | select(. != null and . != "") | plain] | .[0] // "";
+        '
+        # cell VALUE escapes a "|" for a Markdown table cell.
+        cell() {
+          printf '%s' "${1//|/\\|}"
+        }
+        # annotation VALUE escapes "%", which a workflow command decodes.
+        annotation() {
+          printf '%s' "${1//%/%25}"
+        }
+
         if [ -z "$RESULT" ]; then
-          echo "::error::kapi up produced no result record — the run did not complete"
+          if [ -n "$WATCH_ENDED" ]; then
+            ENDED="$(jq -r "${JQ_SAFE}"' [field(.reason), field(.stage)] | map(select(. != "")) | join(", at the stage ")' <<< "$WATCH_ENDED")"
+            echo "::error::kapi up stopped watching the server run (${ENDED:-no reason given}) and produced no result record"
+          else
+            echo "::error::kapi up produced no result record, so the run did not complete"
+          fi
           exit 1
         fi
 
-        CONVERGED="$(jq -r '.converged // false' <<< "$RESULT")"
-        PASSES="$(jq -r '.passes // 0' <<< "$RESULT")"
+        CONVERGED="$(jq -r '.converged == true' <<< "$RESULT")"
+        PASSES="$(jq -r '(.passes | numbers | floor) // 0' <<< "$RESULT")"
         # kapi 1.4 and later name the list parked_scopes; kapi 1.3 parkedScopes.
         # Each locale is percent-encoded (@uri), which leaves a locale tag as
         # it is and keeps a comma, a "|" or a line break in a name from
         # breaking the output, the summary table or an annotation.
         PARKED="$(jq -r '[(.parked_scopes // .parkedScopes // [])[]?.locale | strings | @uri] | unique | join(",")' <<< "$RESULT")"
 
-        if [ "$CONVERGED" = "true" ]; then
+        # From kapi 1.4 a run on the server venue also carries `watch` (did
+        # the watch see the run end, why it stopped, the stage it was in) and
+        # `run` (the run's state read from the server after the pull). A local
+        # run, and an older kapi, write neither.
+        WATCH_COMPLETE="$(jq -r 'if (.watch | type) == "object" and .watch.complete == false then "false" else "true" end' <<< "$RESULT")"
+        RUN_STATE="$(jq -r "${JQ_SAFE}"' field(.run.state?)' <<< "$RESULT")"
+        RUN_ID="$(jq -r "${JQ_SAFE}"' field(.run.id?)' <<< "$RESULT")"
+        WATCH_REASON="$(jq -r "${JQ_SAFE}"' field(.watch.reason?)' <<< "$RESULT")"
+        STAGE="$(jq -r "${JQ_SAFE}"' field(.watch.stage?, .run.stage?)' <<< "$RESULT")"
+        if [ -n "$WATCH_ENDED" ]; then
+          [ -n "$RUN_ID" ] || RUN_ID="$(jq -r "${JQ_SAFE}"' field(.id)' <<< "$WATCH_ENDED")"
+          [ -n "$WATCH_REASON" ] || WATCH_REASON="$(jq -r "${JQ_SAFE}"' field(.reason)' <<< "$WATCH_ENDED")"
+          [ -n "$STAGE" ] || STAGE="$(jq -r "${JQ_SAFE}"' field(.stage)' <<< "$WATCH_ENDED")"
+        fi
+
+        # The translations the pull could not write into their files. Every
+        # other translation was written.
+        UNWRITTEN_JSON="$(jq -c '.unwritten | if type == "array" then map(select(type == "object")) else [] end' <<< "$RESULT")"
+        UNWRITTEN_COUNT="$(jq -r 'length' <<< "$UNWRITTEN_JSON")"
+        UNWRITTEN_SHOWN=50
+
+        if [ "$CONVERGED" = "true" ] || [ "$RUN_STATE" = "converged" ]; then
           OUTCOME="converged"
+        elif [ "$RUN_STATE" = "failed" ] || [ "$RUN_STATE" = "canceled" ]; then
+          echo "run_status=failed" >> "$GITHUB_OUTPUT"
+          echo "::error::The server run ${RUN_STATE} after the pull, so this step reports none of its work"
+          exit 1
+        elif [ "$RUN_STATE" = "parked" ]; then
+          OUTCOME="parked"
+        elif [ "$WATCH_COMPLETE" = "false" ]; then
+          # The watch ended before the run did: at kapi's --timeout, or when
+          # the event stream was lost. The run goes on at the server, and this
+          # step delivers what had landed by the pull. It did not park.
+          OUTCOME="still_running"
         else
           OUTCOME="parked"
         fi
@@ -377,6 +458,8 @@ runs:
           echo "outcome=${OUTCOME}"
           echo "passes=${PASSES}"
           echo "parked-locales=${PARKED}"
+          if [ "$OUTCOME" = "still_running" ]; then echo "stage=${STAGE}"; else echo "stage="; fi
+          echo "unwritten-count=${UNWRITTEN_COUNT}"
         } >> "$GITHUB_OUTPUT"
 
         {
@@ -384,16 +467,62 @@ runs:
           echo
           echo "| | |"
           echo "|---|---|"
-          echo "| Outcome | **${OUTCOME}** |"
+          if [ "$OUTCOME" = "still_running" ]; then
+            echo "| Outcome | **still running** |"
+          else
+            echo "| Outcome | **${OUTCOME}** |"
+          fi
           echo "| Passes | ${PASSES} |"
           echo "| Parked locales | ${PARKED:-—} |"
+          if [ -n "$RUN_ID" ]; then
+            echo "| Run | \`$(cell "$RUN_ID")\` |"
+          fi
+          if [ "$OUTCOME" = "still_running" ]; then
+            echo "| Stage | $( [ -n "$STAGE" ] && echo "\`$(cell "$STAGE")\`" || echo "not reported" ) |"
+            echo "| Watch ended | $( [ -n "$WATCH_REASON" ] && echo "\`$(cell "$WATCH_REASON")\`" || echo "not reported" ) |"
+          fi
+          echo "| Unwritten translations | ${UNWRITTEN_COUNT} |"
+          if [ "$OUTCOME" = "still_running" ]; then
+            echo
+            echo "The watch ended before the run did. The run goes on at the server; this step delivered what had landed by the pull, and a later run delivers the rest."
+          fi
+          if [ "$UNWRITTEN_COUNT" -gt 0 ]; then
+            echo
+            echo "### Translations the pull could not write"
+            echo
+            echo "Every other translation was written."
+            echo
+            echo "| File | Language | Block | Reason |"
+            echo "|---|---|---|---|"
+            jq -r --argjson n "$UNWRITTEN_SHOWN" "${JQ_SAFE}"'
+              def code(f): field(f) | gsub("\\|"; "\\|") | if . == "" then "" else "`\(.)`" end;
+              .[:$n][] | "| \(code(.file)) | \(code(.language)) | \(code(.block)) | \(field(.reason) | gsub("\\|"; "\\|")) |"' <<< "$UNWRITTEN_JSON"
+            if [ "$UNWRITTEN_COUNT" -gt "$UNWRITTEN_SHOWN" ]; then
+              echo
+              echo "The list shows the first ${UNWRITTEN_SHOWN}. The job log holds the full result record."
+            fi
+          fi
         } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$UNWRITTEN_COUNT" -gt 0 ]; then
+          echo "::warning title=Unwritten translations::kapi up could not write ${UNWRITTEN_COUNT} translation(s) into their files. The job summary lists them."
+        fi
+
+        if [ "$OUTCOME" = "still_running" ]; then
+          echo "Run still running after ${PASSES} pass(es)${STAGE:+, at the stage ${STAGE}}."
+          echo "::warning title=Run still running::kapi up stopped watching the server run before it ended$( [ -n "$STAGE" ] && annotation " (stage: ${STAGE})" ). This step delivered what had landed by the pull."
+          if [ "${FAIL_ON_STILL_RUNNING:-false}" = "true" ]; then
+            echo "::error::fail-on-still-running is set and the watch ended before the run"
+            exit 1
+          fi
+          exit 0
+        fi
 
         echo "Run ${OUTCOME} after ${PASSES} pass(es)."
         if [ "$OUTCOME" = "parked" ]; then
           # Parked is pending work, not a broken run: what it caught up is
           # real progress and still reaches has-changes/changed-files.
-          echo "::warning::Translations parked${PARKED:+ for: ${PARKED}} — work remains that the loop could not carry to the ship gate."
+          echo "::warning::Translations parked${PARKED:+ for: ${PARKED}}. Work remains that the loop could not carry to the ship gate."
           if [ "$FAIL_ON_PARKED" = "true" ]; then
             echo "::error::fail-on-parked is set and the run parked"
             exit 1
@@ -506,6 +635,8 @@ runs:
         OUTCOME: ${{ steps.run-kapi.outputs.outcome }}
         PASSES: ${{ steps.run-kapi.outputs.passes }}
         PARKED: ${{ steps.run-kapi.outputs.parked-locales }}
+        STAGE: ${{ steps.run-kapi.outputs.stage }}
+        UNWRITTEN: ${{ steps.run-kapi.outputs.unwritten-count }}
         GATE: ${{ steps.run-kapi.outputs.gate }}
         RESULT: ${{ steps.run-kapi.outputs.result }}
         CAUSE: ${{ steps.run-kapi.outputs.did-not-run-cause }}
@@ -544,15 +675,32 @@ runs:
 
         ${ICON} **Did not run** (\`${CAUSE}\`): ${DID_NOT_RUN_SUMMARY} See the [run log](${RUN_URL}) for the reasons."
         elif [ -n "$OUTCOME" ]; then
+          # The step that wrote these outputs removed control characters and
+          # backticks from the stage; a "|" is escaped here for the table.
+          ROWS="| Outcome | **${OUTCOME//_/ }** |
+        | Passes | ${PASSES:-—} |
+        | Parked locales | ${PARKED:-—} |"
+          if [ "$OUTCOME" = "still_running" ]; then
+            STAGE_CELL="not reported"
+            [ -n "${STAGE:-}" ] && STAGE_CELL="\`${STAGE//|/\\|}\`"
+            ROWS="${ROWS}
+        | Stage | ${STAGE_CELL} |"
+          fi
+          ROWS="${ROWS}
+        | Unwritten translations | ${UNWRITTEN:-0} |"
+          NOTE=""
+          if [ "$OUTCOME" = "still_running" ]; then
+            NOTE="
+        The watch ended before the run did. The run goes on at the server; this delivery holds what had landed by the pull.
+        "
+          fi
           BODY="${MARKER}
         ## kapi up report
 
         | | |
         |---|---|
-        | Outcome | **${OUTCOME}** |
-        | Passes | ${PASSES:-—} |
-        | Parked locales | ${PARKED:-—} |
-
+        ${ROWS}
+        ${NOTE}
         _[Run](${RUN_URL})_"
         else
           echo "Nothing to report — skipping comment."

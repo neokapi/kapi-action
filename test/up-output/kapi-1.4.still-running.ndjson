@@ -1,0 +1,3 @@
+{"type":"pass_start","pass":1,"max_passes":5,"pending":["fr","de"]}
+{"type":"watch_ended","id":"r1","reason":"timeout","stage":"ai_translate","detail":"stopped watching after 15m0s"}
+{"type":"result","flow":"default","passes":0,"converged":false,"locales":[],"run":{"id":"r1","state":"running","passes":0,"stage":"ai_translate"},"watch":{"complete":false,"reason":"timeout","stage":"ai_translate"}}
