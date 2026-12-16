@@ -30,8 +30,8 @@ jobs:
 
       - uses: neokapi/setup-kapi@v1
         with:
-          # A recipe with a bowrain: block runs the loop on the server.
-          auth-token: ${{ secrets.BOWRAIN_AUTH_TOKEN }}
+          # A recipe with a server: block runs the loop on the server.
+          auth-token: ${{ secrets.KAPI_SERVER_TOKEN }}
 
       - uses: neokapi/kapi-action@v1
         env:
