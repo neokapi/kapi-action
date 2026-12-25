@@ -401,6 +401,21 @@ jobs:
           yq --version
           test/check-outcomes.sh
 
+  test-rules:
+    name: "check with the project's rules (kapi stub)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # A project connected to Bowrain keeps its rules on the server. The
+      # harness runs the check with and without them, and asserts that a pass
+      # without them says so, and that the sign-in is used only with a kapi
+      # that sends it to no other server.
+      - name: Run the rules harness
+        run: |
+          yq --version
+          test/rules.sh
+
   test-run-keyless:
     name: "pseudo-translate (general runner)"
     runs-on: ubuntu-latest

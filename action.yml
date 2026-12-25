@@ -61,11 +61,20 @@ inputs:
     default: ""
   context-sync:
     description: >-
-      Move the project's context through the backend its kapi.yaml declares
-      under `context:` (kapi 1.3 and later). `pull` runs `kapi context pull`
-      before the command; `true` also runs `kapi context push` after it, unless
-      the run is a plan. Pushing a git backend needs `permissions: contents:
-      write`; a pull request from a fork can pull and cannot push.
+      Read and share the project's context: its terms, voice profiles and
+      decisions. `auto` reads it before `command: check` in a project connected
+      to Bowrain, and shares nothing back (kapi 1.5 and later). `pull` reads it
+      before any command, and `true` also shares what the run recorded after it,
+      unless the run is a plan (kapi 1.3 and later). `false` does neither.
+      Sharing through a git backend needs `permissions: contents: write`; a
+      pull request from a fork can read and cannot share.
+    required: false
+    default: "auto"
+  require-rules:
+    description: >-
+      With `command: check`: fail with exit 4 unless the project's rules were
+      read from Bowrain. A project that names no server fails too, because a
+      pull request can take the server out of `kapi.yaml`.
     required: false
     default: "false"
 
@@ -101,9 +110,15 @@ outputs:
     description: >-
       With `command: check`, when `result` is `did_not_run`: `checker_invalid`
       (a checker failed its canary, so the result cannot be trusted),
-      `nothing_to_check`, `content_not_checked`, or `unknown` when kapi's
-      output named no cause
+      `nothing_to_check`, `content_not_checked`, `rules_not_read` (with
+      `require-rules`), or `unknown` when kapi's output named no cause
     value: ${{ steps.run-kapi.outputs.did-not-run-cause }}
+  rules-read:
+    description: >-
+      Whether the project's rules were read from where the team keeps them:
+      `true`, `false`, or `none` for a project that keeps them nowhere else.
+      Empty when nothing had to be read
+    value: ${{ steps.rules.outputs.rules-read }}
   plan-missing:
     description: "With `plan: true`: pending units across all locales (empty when kapi's plan did not report it)"
     value: ${{ steps.run-kapi.outputs.plan-missing }}
@@ -129,16 +144,114 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Pull the project's context
-      if: ${{ inputs.context-sync == 'pull' || inputs.context-sync == 'true' }}
+    - name: Read the project's context
+      id: rules
+      if: ${{ inputs.context-sync != 'false' }}
       shell: bash
       env:
+        COMMAND: ${{ inputs.command }}
+        ARGS: ${{ inputs.args }}
         PROJECT: ${{ inputs.project }}
+        CONTEXT_SYNC: ${{ inputs.context-sync }}
       run: |
         set -euo pipefail
-        cmd=(kapi context pull)
-        [ -n "$PROJECT" ] && cmd+=(-p "$PROJECT")
-        "${cmd[@]}"
+        at=()
+        [ -n "$PROJECT" ] && at=(-p "$PROJECT")
+
+        # read_context reads what the team keeps and shares nothing back.
+        read_context() {
+          kapi context sync --no-push ${at[@]+"${at[@]}"}
+        }
+        # report STATE [HEAD WHY] tells the check and its report what was read.
+        # WHY goes on one line, so nothing in it can write an output of its own.
+        report() {
+          echo "rules-read=$1" >> "$GITHUB_OUTPUT"
+          [ "$1" = "false" ] || return 0
+          echo "rules-head=$2" >> "$GITHUB_OUTPUT"
+          echo "rules-why=$(tr -d '\r\n' <<< "$3")" >> "$GITHUB_OUTPUT"
+          echo "::warning title=Not checked with your team's rules::$(tr -d '\r\n' <<< "${3//%/%25}")"
+        }
+
+        case "$CONTEXT_SYNC" in
+          pull | true)
+            read_context
+            KIND="$(kapi context sync --status --json ${at[@]+"${at[@]}"} 2>/dev/null | jq -r '.kind // empty' 2>/dev/null)" || KIND=""
+            if [ "$KIND" = "local" ]; then report none; else report true; fi
+            exit 0
+            ;;
+          auto) ;;
+          *)
+            echo "::error::context-sync is \"auto\", \"pull\", \"true\" or \"false\""
+            exit 1
+            ;;
+        esac
+        [ "$COMMAND" = "check" ] || exit 0
+
+        # A connected project keeps its rules on its Bowrain server, and a
+        # runner starts with none: checked without them, text that breaks one
+        # passes.
+        MISSING="without the rules your team keeps in Bowrain"
+        UNSURE="rules may be missing"
+
+        # The rules have to be those of the project that is checked.
+        read -ra words <<< "$ARGS" || true
+        for word in ${words[@]+"${words[@]}"}; do
+          if [[ "$word" =~ ^(-[hqvy]*p|--project(=|$)) ]]; then
+            report false "$UNSURE" "args names the project. Name it with the project input, so its rules can be read."
+            exit 0
+          fi
+        done
+        # kapi finds a project by its -p, by KAPI_PROJECT, or in this folder.
+        RECIPE="${PROJECT:-${KAPI_PROJECT:-kapi.yaml}}"
+        [ -d "$RECIPE" ] && RECIPE="${RECIPE%/}/kapi.yaml"
+        if [ -z "${PROJECT}${KAPI_PROJECT:-}" ] && [ ! -f kapi.yaml ]; then
+          report none
+          exit 0
+        fi
+
+        VERSION="$(kapi version --json 2>/dev/null | jq -r '.version // empty' 2>/dev/null)" || VERSION=""
+        VERSION="${VERSION#v}"
+        # Where the rules are is kapi's to say, not a pattern's: a project can
+        # spell the block in more than one way. This contacts no server.
+        KIND="$(kapi context sync --status --json ${at[@]+"${at[@]}"} 2>/dev/null | jq -r '.kind // empty' 2>/dev/null)" || KIND=""
+
+        # kapi.yaml names the server, and in a pull request anyone can write
+        # kapi.yaml. The token may only go to the server it is for. Every kapi
+        # command holds to that from 1.5.0 on. Earlier ones send it to the
+        # server kapi.yaml names, so nothing is read with them.
+        IFS=.- read -r MAJOR MINOR _ <<< "$VERSION" || true
+        BOUND=false
+        if [[ "${MAJOR:-}" =~ ^[0-9]+$ && "${MINOR:-}" =~ ^[0-9]+$ ]]; then
+          if [ "$MAJOR" -gt 1 ] || { [ "$MAJOR" -eq 1 ] && [ "$MINOR" -ge 5 ]; }; then BOUND=true; fi
+        fi
+
+        if [ "$BOUND" = "true" ] && [ "$KIND" = "local" ]; then
+          report none
+        elif [ "$BOUND" = "true" ] && [ -z "$KIND" ]; then
+          report false "$UNSURE" "kapi could not read kapi.yaml to find out where the project keeps its rules."
+        elif [ -z "$KIND" ] || [ "$KIND" = "local" ]; then
+          # kapi 1.4 and earlier do not know every block that connects a
+          # project, so their "local" settles nothing. A file with none of the
+          # words such a block can have does.
+          if [ -r "$RECIPE" ] && ! grep -qiE 'server|remote|context|bowrain' "$RECIPE"; then
+            report none
+          else
+            report false "$UNSURE" "kapi ${VERSION:-of an unknown version} could not say whether this project keeps rules in Bowrain. If it does, they were not read. Use kapi 1.5.0 or later."
+          fi
+        elif [ "$BOUND" != "true" ]; then
+          report false "$MISSING" "This job runs kapi ${VERSION}, and reading them needs kapi 1.5.0 or later."
+        elif [ "$KIND" != "git" ] && [ -z "${KAPI_SERVER_TOKEN:-}" ]; then
+          report false "$MISSING" "KAPI_SERVER_TOKEN is not set in this job. GitHub gives a pull request from a fork, and one from Dependabot, none of the repository's secrets."
+        else
+          rc=0
+          read_context || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            report false "$MISSING" "kapi could not read them (exit ${rc}). The job log says why."
+            echo "::error::Nothing was checked: the project's rules could not be read (exit ${rc})"
+            exit "$rc"
+          fi
+          report true
+        fi
 
     - name: Run kapi
       id: run-kapi
@@ -153,6 +266,10 @@ runs:
         PLAN: ${{ inputs.plan }}
         FAIL_ON_PARKED: ${{ inputs.fail-on-parked }}
         FAIL_ON_STILL_RUNNING: ${{ inputs.fail-on-still-running }}
+        REQUIRE_RULES: ${{ inputs.require-rules }}
+        RULES_READ: ${{ steps.rules.outputs.rules-read }}
+        RULES_HEAD: ${{ steps.rules.outputs.rules-head }}
+        RULES_WHY: ${{ steps.rules.outputs.rules-why }}
       run: |
         set -euo pipefail
         cmd=(kapi "$COMMAND")
@@ -237,6 +354,23 @@ runs:
 
         # ---------- check: the quality gate, with distinct exit-3 and exit-4 signals ----------
         if [ "$COMMAND" = "check" ]; then
+          if [ "${REQUIRE_RULES:-false}" = "true" ] && [ "${RULES_READ:-}" != "true" ]; then
+            # Reported as kapi reports a check that did not run.
+            SUMMARY="require-rules is set and the project's rules were not read"
+            ADVICE="${RULES_WHY:-The project names no Bowrain server, or context-sync is off.}"
+            {
+              echo "result=did_not_run"
+              echo "did-not-run-cause=rules_not_read"
+              echo "did-not-run-summary=${SUMMARY}. ${ADVICE}"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "## kapi check"
+              echo
+              echo "⚠️ **Did not run** (\`rules_not_read\`): ${SUMMARY}. ${ADVICE}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::kapi check did not run (exit 4, rules_not_read): ${SUMMARY}. ${ADVICE//%/%25}"
+            exit 4
+          fi
           printf 'Running:'; printf ' %q' "${cmd[@]}"; echo
           # || rc=$? keeps the check's exit code without tripping errexit, so the
           # annotation, summary, and outputs still publish when it fails.
@@ -251,7 +385,11 @@ runs:
             {
               echo "## kapi check"
               echo
-              echo "✅ **Gate: pass**"
+              if [ "${RULES_READ:-}" = "false" ]; then
+                echo "⚠️ **Gate: pass, ${RULES_HEAD}**. ${RULES_WHY}"
+              else
+                echo "✅ **Gate: pass**"
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
           elif [ "$rc" -eq 3 ]; then
             {
@@ -261,7 +399,11 @@ runs:
             {
               echo "## kapi check"
               echo
-              echo "❌ **Gate: unmet**. A voice, terminology, QA or coverage gate failed. See the findings in the job log."
+              if [ "${RULES_READ:-}" = "false" ]; then
+                echo "❌ **Gate: unmet, ${RULES_HEAD}**. A voice, terms, QA or coverage gate failed. See the findings in the job log. ${RULES_WHY}"
+              else
+                echo "❌ **Gate: unmet**. A voice, terms, QA or coverage gate failed. See the findings in the job log."
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::kapi gate unmet (exit 3) — content quality gates failed; read the findings and fix them. This is 'not on-spec yet', not a crash."
             exit 3
@@ -535,14 +677,14 @@ runs:
     # already did, and a later step that succeeds does not undo it. A run that
     # failed any other way reports nothing, so a delivery step is never handed
     # the partial work of a broken `kapi up`.
-    - name: Push the context the run recorded
+    - name: Share the context the run recorded
       if: ${{ inputs.context-sync == 'true' && inputs.plan != 'true' }}
       shell: bash
       env:
         PROJECT: ${{ inputs.project }}
       run: |
         set -euo pipefail
-        cmd=(kapi context push)
+        cmd=(kapi context sync)
         [ -n "$PROJECT" ] && cmd+=(-p "$PROJECT")
         "${cmd[@]}"
 
@@ -641,6 +783,9 @@ runs:
         RESULT: ${{ steps.run-kapi.outputs.result }}
         CAUSE: ${{ steps.run-kapi.outputs.did-not-run-cause }}
         DID_NOT_RUN_SUMMARY: ${{ steps.run-kapi.outputs.did-not-run-summary }}
+        RULES_READ: ${{ steps.rules.outputs.rules-read }}
+        RULES_HEAD: ${{ steps.rules.outputs.rules-head }}
+        RULES_WHY: ${{ steps.rules.outputs.rules-why }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
         set -euo pipefail
@@ -656,10 +801,19 @@ runs:
 
         _[Run](${RUN_URL}) · estimate is source-chars/4, no provider calls._"
         elif [ -n "$GATE" ]; then
-          if [ "$GATE" = "pass" ]; then
-            HEAD="✅ **Gate: pass** — every requested gate passed."
+          # A pass without the team's rules says so where people look first.
+          PART=""
+          MORE=""
+          if [ "${RULES_READ:-}" = "false" ]; then
+            PART=", ${RULES_HEAD}"
+            MORE=" ${RULES_WHY}"
+          fi
+          if [ "$GATE" = "pass" ] && [ -z "$PART" ]; then
+            HEAD="✅ **Gate: pass**. Every requested gate passed."
+          elif [ "$GATE" = "pass" ]; then
+            HEAD="⚠️ **Gate: pass${PART}**. The gates that did run passed.${MORE}"
           else
-            HEAD="❌ **Gate: unmet** — a content quality gate failed. See the [run log](${RUN_URL}) for the findings."
+            HEAD="❌ **Gate: unmet${PART}**. A content quality gate failed. See the [run log](${RUN_URL}) for the findings.${MORE}"
           fi
           BODY="${MARKER}
         ## kapi check
