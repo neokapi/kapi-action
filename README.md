@@ -213,9 +213,8 @@ A check can also end without a verdict. kapi exits `4` when the check did not ru
 | `checker_invalid` | A checker failed its canary, so the run's result cannot be trusted. Read it as neither a pass nor a gate failure, and fix or report the checker. |
 | `nothing_to_check` | There was nothing in scope to check. |
 | `content_not_checked` | Content in scope was not checked, for example a gate named with `--gate` that has nothing bound in `kapi.yaml`, or a changed file whose blocks could not be located. |
-| `unknown` | kapi's output named no cause. |
-
 | `rules_not_read` | `require-rules` is set, and the project's rules were not read from Bowrain. |
+| `unknown` | kapi's output named no cause. |
 
 The Action reads the cause from the report kapi printed, in whichever format `args` asks for (text, `--json`, or `--output-format yaml`), and passes your command line through unchanged. kapi releases that predate the did-not-run verdict never exit `4`; with them the step behaves as before, and `result` is `passed`, `failed`, or `error`.
 
