@@ -10,7 +10,7 @@ This action requires the `kapi` CLI to be installed. Use [`neokapi/setup-kapi@v1
 
 ### Bring translations up to date
 
-`kapi up` runs the kapi loop, and is the Action's default. It needs kapi 1.2.0 or later, which `neokapi/setup-kapi@v1` installs by default. In a server-connected project, a recipe with a `bowrain:` block, it pushes, catches up on the Bowrain server, and pulls the produced targets back; give setup-kapi the server token. With no server it runs the same loop locally and needs an AI provider key, such as `ANTHROPIC_API_KEY`.
+`kapi up` runs the kapi loop, and is the Action's default. It needs kapi 1.2.0 or later, which `neokapi/setup-kapi@v1` installs by default. In a server-connected project, one whose `kapi.yaml` has a `server:` block, it pushes, catches up on the Bowrain server, and pulls the produced targets back; give setup-kapi the server token. With no server it runs the same loop locally and needs an AI provider key, such as `ANTHROPIC_API_KEY`.
 
 ```yaml
 name: Translations
@@ -30,7 +30,7 @@ jobs:
 
       - uses: neokapi/setup-kapi@v1
         with:
-          # A recipe with a server: block runs the loop on the server.
+          # A project whose kapi.yaml has a server: block runs the loop on the server.
           auth-token: ${{ secrets.KAPI_SERVER_TOKEN }}
 
       - uses: neokapi/kapi-action@v1
@@ -78,7 +78,7 @@ The run id, stage, file names, block names and reasons in these reports come fro
 
 ### How the loop works
 
-`kapi up` treats the recipe as the desired state — the languages the project targets, and the ship gates that define *shippable* — and reconciles the content toward it. Each pass, for every language behind its gate:
+`kapi up` treats `kapi.yaml` as the desired state — the languages the project targets, and the ship gates that define *shippable* — and reconciles the content toward it. Each pass, for every language behind its gate:
 
 1. **Reuse**: exact content-memory matches fill first, for free.
 2. **Translate**: the configured AI provider fills what remains, with the project's terminology and voice context.
@@ -99,7 +99,7 @@ flowchart LR
     RV -.->|next run sees it| U
 ```
 
-**Parked work is the review queue, not an error.** What the machine couldn't decide waits for a person: review the wording, approve or fix it, and the approval is recorded in the project's context (with `kapi apply` or the Review page of Kapi Desktop), or the connected server records it. Push it with `kapi context push`, and a run with `context-sync` takes it in. Approvals raise the `established` coverage the ship gate measures, so the next run and the next gate see them. `kapi check --ship` (see [Gate pull requests](#gate-pull-requests-on-content-quality)) is what enforces the bar at release time.
+**Parked work is the review queue, not an error.** What the machine couldn't decide waits for a person: review the wording, approve or fix it, and the approval is recorded in the project's context (with `kapi apply` or the Review page of Kapi Desktop), or the connected server records it. Share it with `kapi context sync`, and a run with `context-sync` takes it in. Approvals raise the `established` coverage the ship gate measures, so the next run and the next gate see them. `kapi check --ship` (see [Gate pull requests](#gate-pull-requests-on-content-quality)) is what enforces the bar at release time.
 
 The kapi up report (outcome, passes, parked locales, unwritten translations, and the stage of a run that is still going) is always written to the job summary. Under the hood the Action runs `kapi up --json`, an NDJSON stream: one convergence event per line, closed by a single `{"type":"result", ...}` record. That record is the contract; the events are the log. It becomes the `outcome`, `passes`, `parked-locales`, `stage` and `unwritten-count` outputs.
 
@@ -212,10 +212,31 @@ A check can also end without a verdict. kapi exits `4` when the check did not ru
 |---|---|
 | `checker_invalid` | A checker failed its canary, so the run's result cannot be trusted. Read it as neither a pass nor a gate failure, and fix or report the checker. |
 | `nothing_to_check` | There was nothing in scope to check. |
-| `content_not_checked` | Content in scope was not checked, for example a gate named with `--gate` that has nothing bound in the recipe, or a changed file whose blocks could not be located. |
+| `content_not_checked` | Content in scope was not checked, for example a gate named with `--gate` that has nothing bound in `kapi.yaml`, or a changed file whose blocks could not be located. |
 | `unknown` | kapi's output named no cause. |
 
+| `rules_not_read` | `require-rules` is set, and the project's rules were not read from Bowrain. |
+
 The Action reads the cause from the report kapi printed, in whichever format `args` asks for (text, `--json`, or `--output-format yaml`), and passes your command line through unchanged. kapi releases that predate the did-not-run verdict never exit `4`; with them the step behaves as before, and `result` is `passed`, `failed`, or `error`.
+
+#### The rules your team keeps in Bowrain
+
+A project connected to Bowrain keeps its terms, voice and decisions on the server. A runner starts without them, so text that breaks one of them would pass. Give setup-kapi the server token, and the Action reads them before the check:
+
+```yaml
+      - uses: neokapi/setup-kapi@v1
+        with:
+          auth-token: ${{ secrets.KAPI_SERVER_TOKEN }}
+      - uses: neokapi/kapi-action@v1
+        with:
+          command: check
+          args: "--ship"
+          require-rules: "true"
+```
+
+The Action shares nothing back, and it needs kapi 1.5.0 or later. Earlier releases could send the token to any server that `kapi.yaml` names, and in a pull request anyone can write that file.
+
+When the rules could not be read, for example in a pull request from a fork, the check still runs. The report then says "pass, without the rules your team keeps in Bowrain", and the `rules-read` output is `false`. Set `require-rules: "true"` to fail instead. When the server can't be reached, nothing is checked and the step fails.
 
 ### Run any other kapi command
 
@@ -234,17 +255,17 @@ This runs `kapi run -p kapi.yaml translate`.
 
 ### Share the project's context
 
-A project whose `kapi.yaml` declares a context backend keeps its terms, voice
-profiles, approved wording and decisions there rather than in files the
-repository carries:
+A project can keep its terms, voice profiles, approved wording and decisions in
+the repository's own git data instead of on a server:
 
 ```yaml
 context:
   backend: git        # the context lives on refs/kapi/context in this repository
 ```
 
-`context-sync` moves it around the run: `pull` takes in what the team pushed
-before the command runs, and `true` also pushes what the run recorded after it.
+`context-sync: pull` reads what the team shared before the command runs, with
+`kapi context sync --no-push`. `true` also shares what the run recorded after
+it, with `kapi context sync`.
 
 ```yaml
 permissions:
@@ -259,12 +280,12 @@ steps:
 ```
 
 A pull request from a fork can pull and cannot push, so use `context-sync: pull`
-there. A pull or push that cannot reach the backend exits with status 5 and
+there. A run that cannot reach the backend exits with status 5 and
 changes nothing.
 
 ### Settle suggestions after a merge
 
-A suggestion recorded in the project's context becomes an established rule once a person's signal backs it, and a change reaching the default branch is one: a person reviewed and merged it. Run `kapi context settle --merged` on a push to the default branch to record that evidence and establish what it backs. The same range records the same evidence, so a rerun changes nothing.
+A suggestion recorded in the project's context becomes an established rule once a person's signal backs it, and a change reaching the default branch is one: a person reviewed and merged it. Run `kapi context sync --merged` on a push to the default branch to record that evidence and establish what it backs. The same range records the same evidence, so a rerun changes nothing.
 
 The evidence lands in kapi's workspace on the runner, so keep the data directory between runs:
 
@@ -291,7 +312,7 @@ jobs:
       - uses: neokapi/kapi-action@v1
         with:
           command: context
-          args: "settle --merged ${{ github.event.before }}..${{ github.sha }} --merger ${{ github.actor }}"
+          args: "sync --merged ${{ github.event.before }}..${{ github.sha }} --merger ${{ github.actor }}"
 ```
 
 The pull request is read from the merge commit's subject (`(#412)` or `Merge pull request #412`); pass `--pr` in `args` when it is not there.
@@ -301,13 +322,13 @@ must never be committed. When `KAPI_DATA_DIR` names a directory inside the
 repository, the Action leaves it out of `has-changes` and `changed-files` and
 prints a warning.
 
-A project with a context backend can leave out the cache and the data
-directory: set `context-sync: true` on the settle step, and it pulls the
-context, settles, and pushes the rules it established.
+A project with a context backend, or one connected to Bowrain, can leave out the
+cache and the data directory: the command reads the context, settles, and
+shares the rules it established.
 
 ### Caching
 
-`neokapi/setup-kapi@v1` keeps kapi's parse cache between runs, so a later run replays files it already parsed and this Action needs no cache step of its own. Its `parse-cache` input is on by default for a project with a `kapi.yaml`. Older setup-kapi releases name the input `cache-tm`, and newer ones still accept that name with a deprecation warning. Set setup-kapi's `project-dir` when the recipe is not at the repository root. To carry the cache yourself, set `KAPI_PARSE_CACHE_DIR` to a fixed absolute directory outside the repository, let kapi create it, and cache that directory; kapi stops with an error when the directory is inside the repository, is a link, belongs to another user, or gives group or other users any access (kapi 1.3 and earlier keep the parse cache in the checkout, at `.kapi/work/cache/docs`).
+`neokapi/setup-kapi@v1` keeps kapi's parse cache between runs, so a later run replays files it already parsed and this Action needs no cache step of its own. Its `parse-cache` input is on by default for a project with a `kapi.yaml`. Older setup-kapi releases name the input `cache-tm`, and newer ones still accept that name with a deprecation warning. Set setup-kapi's `project-dir` when `kapi.yaml` is not at the repository root. To carry the cache yourself, set `KAPI_PARSE_CACHE_DIR` to a fixed absolute directory outside the repository, let kapi create it, and cache that directory; kapi stops with an error when the directory is inside the repository, is a link, belongs to another user, or gives group or other users any access (kapi 1.3 and earlier keep the parse cache in the checkout, at `.kapi/work/cache/docs`).
 
 Cache nothing else of kapi's state. The project store holds the targets a run produced, and a restored copy changes what `kapi status`, `kapi check --ship` and `kapi up` report.
 
@@ -317,14 +338,15 @@ Cache nothing else of kapi's state. The project store holds the targets a run pr
 |---|---|---|
 | `command` | `up` | Kapi subcommand to execute |
 | `args` | | Additional arguments |
-| `project` | | Path to the `kapi.yaml` recipe (`-p` flag) |
+| `project` | | Path to `kapi.yaml` (`-p` flag) |
 | `plan` | `false` | With `command: up`: a dry run reporting pending work, content-memory leverage and a token estimate; no writes, no provider calls |
 | `fail-on-parked` | `false` | With `command: up`, fail the workflow when the run parks instead of reporting partial progress |
 | `fail-on-still-running` | `false` | With `command: up`, fail the workflow when kapi stopped watching the server run before it ended, instead of reporting what had landed |
 | `pr-comment` | `false` | Sticky report comment on pull-request events, including for a failed gate or a check that did not run |
 | `token` | `${{ github.token }}` | Token for the sticky PR comment |
 | `paths` | | Space-separated paths to scan for changes (whole working tree if empty) |
-| `context-sync` | `false` | `pull` runs `kapi context pull` before the command; `true` also runs `kapi context push` after it, except in plan mode (kapi 1.3 and later) |
+| `context-sync` | `auto` | `auto` reads the project's rules from Bowrain before `command: check` (kapi 1.5 and later). `pull` reads the project's context before any command; `true` also shares what the run recorded after it, except in plan mode (kapi 1.3 and later). `false` does neither |
+| `require-rules` | `false` | With `command: check`: fail with exit 4 unless the project's rules were read from Bowrain |
 
 ## Outputs
 
@@ -338,7 +360,8 @@ Cache nothing else of kapi's state. The project store holds the targets a run pr
 | `unwritten-count` | With `command: up`: how many translations the pull could not write into their files |
 | `gate` | With `command: check`: `pass` or `fail` (empty when the check did not run or errored) |
 | `result` | With `command: check`: `passed` (exit 0), `failed` (exit 3), `did_not_run` (exit 4), or `error` (any other exit code) |
-| `did-not-run-cause` | With `command: check`, when `result` is `did_not_run`: `checker_invalid`, `nothing_to_check`, `content_not_checked`, or `unknown` |
+| `did-not-run-cause` | With `command: check`, when `result` is `did_not_run`: `checker_invalid`, `nothing_to_check`, `content_not_checked`, `rules_not_read`, or `unknown` |
+| `rules-read` | Whether the project's rules were read from where the team keeps them: `true`, `false`, or `none` when the project keeps them nowhere else |
 | `plan-missing` / `plan-memory-exact` / `plan-ai-remaining` / `plan-token-estimate` | With `plan: true`: the plan totals; `plan-memory-exact` counts the units recoverable from exact content-memory matches. Empty when kapi's plan did not report the count |
 | `plan-tm-exact` | Deprecated: use `plan-memory-exact`, which holds the same value |
 | `has-changes` | Whether the run left changes in the working tree for your delivery step (kapi's data directory excluded) |

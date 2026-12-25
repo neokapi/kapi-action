@@ -3,7 +3,30 @@
 # and output to its own outputs. It prints the file named by KAPI_STUB_OUTPUT
 # and exits with KAPI_STUB_EXIT. When KAPI_STUB_ARGV is set, it records the
 # arguments it was called with there, one per line.
+#
+# The step that reads the project's rules asks kapi three things of its own.
+# The stub answers them from KAPI_STUB_VERSION, KAPI_STUB_KIND (where the
+# project keeps its rules; empty fails as a kapi that cannot say) and
+# KAPI_STUB_SYNC_EXIT, and logs each reading of the rules in KAPI_STUB_SYNC.
 set -euo pipefail
+
+case "${1:-} ${2:-}" in
+  "version --json")
+    jq -n --arg v "${KAPI_STUB_VERSION:-}" '{version: $v}'
+    exit 0
+    ;;
+  "context sync")
+    case " $* " in
+      *" --status "*)
+        [ -n "${KAPI_STUB_KIND:-}" ] || exit 1
+        jq -n --arg k "$KAPI_STUB_KIND" '{kind: $k}'
+        exit 0
+        ;;
+    esac
+    echo "$*" >> "${KAPI_STUB_SYNC:-/dev/null}"
+    exit "${KAPI_STUB_SYNC_EXIT:-0}"
+    ;;
+esac
 
 if [ -n "${KAPI_STUB_ARGV:-}" ]; then
   printf '%s\n' "$@" > "$KAPI_STUB_ARGV"
