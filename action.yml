@@ -14,7 +14,7 @@ inputs:
     required: false
     default: ""
   project:
-    description: "Path to the kapi.yaml recipe (-p flag)"
+    description: "Path to kapi.yaml (-p flag)"
     required: false
     default: ""
   plan:
@@ -202,8 +202,8 @@ runs:
           fi
         done
         # kapi finds a project by its -p, by KAPI_PROJECT, or in this folder.
-        RECIPE="${PROJECT:-${KAPI_PROJECT:-kapi.yaml}}"
-        [ -d "$RECIPE" ] && RECIPE="${RECIPE%/}/kapi.yaml"
+        MANIFEST="${PROJECT:-${KAPI_PROJECT:-kapi.yaml}}"
+        [ -d "$MANIFEST" ] && MANIFEST="${MANIFEST%/}/kapi.yaml"
         if [ -z "${PROJECT}${KAPI_PROJECT:-}" ] && [ ! -f kapi.yaml ]; then
           report none
           exit 0
@@ -233,7 +233,7 @@ runs:
           # kapi 1.4 and earlier do not know every block that connects a
           # project, so their "local" settles nothing. A file with none of the
           # words such a block can have does.
-          if [ -r "$RECIPE" ] && ! grep -qiE 'server|remote|context|bowrain' "$RECIPE"; then
+          if [ -r "$MANIFEST" ] && ! grep -qiE 'server|remote|context|bowrain' "$MANIFEST"; then
             report none
           else
             report false "$UNSURE" "kapi ${VERSION:-of an unknown version} could not say whether this project keeps rules in Bowrain. If it does, they were not read. Use kapi 1.5.0 or later."
@@ -436,7 +436,7 @@ runs:
                 ;;
               nothing_to_check)
                 SUMMARY="there was nothing in scope to check"
-                ADVICE="No content reached the check. Confirm the recipe's content paths or the files passed in args."
+                ADVICE="No content reached the check. Confirm the content paths in kapi.yaml or the files passed in args."
                 ;;
               content_not_checked)
                 SUMMARY="content in scope was not checked"

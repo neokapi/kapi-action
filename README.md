@@ -10,7 +10,7 @@ This action requires the `kapi` CLI to be installed. Use [`neokapi/setup-kapi@v1
 
 ### Bring translations up to date
 
-`kapi up` runs the kapi loop, and is the Action's default. It needs kapi 1.2.0 or later, which `neokapi/setup-kapi@v1` installs by default. In a server-connected project, a recipe with a `bowrain:` block, it pushes, catches up on the Bowrain server, and pulls the produced targets back; give setup-kapi the server token. With no server it runs the same loop locally and needs an AI provider key, such as `ANTHROPIC_API_KEY`.
+`kapi up` runs the kapi loop, and is the Action's default. It needs kapi 1.2.0 or later, which `neokapi/setup-kapi@v1` installs by default. In a server-connected project, one whose `kapi.yaml` has a `server:` block, it pushes, catches up on the Bowrain server, and pulls the produced targets back; give setup-kapi the server token. With no server it runs the same loop locally and needs an AI provider key, such as `ANTHROPIC_API_KEY`.
 
 ```yaml
 name: Translations
@@ -30,7 +30,7 @@ jobs:
 
       - uses: neokapi/setup-kapi@v1
         with:
-          # A recipe with a server: block runs the loop on the server.
+          # A project whose kapi.yaml has a server: block runs the loop on the server.
           auth-token: ${{ secrets.KAPI_SERVER_TOKEN }}
 
       - uses: neokapi/kapi-action@v1
@@ -78,7 +78,7 @@ The run id, stage, file names, block names and reasons in these reports come fro
 
 ### How the loop works
 
-`kapi up` treats the recipe as the desired state — the languages the project targets, and the ship gates that define *shippable* — and reconciles the content toward it. Each pass, for every language behind its gate:
+`kapi up` treats `kapi.yaml` as the desired state — the languages the project targets, and the ship gates that define *shippable* — and reconciles the content toward it. Each pass, for every language behind its gate:
 
 1. **Reuse**: exact content-memory matches fill first, for free.
 2. **Translate**: the configured AI provider fills what remains, with the project's terminology and voice context.
@@ -212,7 +212,7 @@ A check can also end without a verdict. kapi exits `4` when the check did not ru
 |---|---|
 | `checker_invalid` | A checker failed its canary, so the run's result cannot be trusted. Read it as neither a pass nor a gate failure, and fix or report the checker. |
 | `nothing_to_check` | There was nothing in scope to check. |
-| `content_not_checked` | Content in scope was not checked, for example a gate named with `--gate` that has nothing bound in the recipe, or a changed file whose blocks could not be located. |
+| `content_not_checked` | Content in scope was not checked, for example a gate named with `--gate` that has nothing bound in `kapi.yaml`, or a changed file whose blocks could not be located. |
 | `unknown` | kapi's output named no cause. |
 
 | `rules_not_read` | `require-rules` is set, and the project's rules were not read from Bowrain. |
@@ -328,7 +328,7 @@ shares the rules it established.
 
 ### Caching
 
-`neokapi/setup-kapi@v1` keeps kapi's parse cache between runs, so a later run replays files it already parsed and this Action needs no cache step of its own. Its `parse-cache` input is on by default for a project with a `kapi.yaml`. Older setup-kapi releases name the input `cache-tm`, and newer ones still accept that name with a deprecation warning. Set setup-kapi's `project-dir` when the recipe is not at the repository root. To carry the cache yourself, set `KAPI_PARSE_CACHE_DIR` to a fixed absolute directory outside the repository, let kapi create it, and cache that directory; kapi stops with an error when the directory is inside the repository, is a link, belongs to another user, or gives group or other users any access (kapi 1.3 and earlier keep the parse cache in the checkout, at `.kapi/work/cache/docs`).
+`neokapi/setup-kapi@v1` keeps kapi's parse cache between runs, so a later run replays files it already parsed and this Action needs no cache step of its own. Its `parse-cache` input is on by default for a project with a `kapi.yaml`. Older setup-kapi releases name the input `cache-tm`, and newer ones still accept that name with a deprecation warning. Set setup-kapi's `project-dir` when `kapi.yaml` is not at the repository root. To carry the cache yourself, set `KAPI_PARSE_CACHE_DIR` to a fixed absolute directory outside the repository, let kapi create it, and cache that directory; kapi stops with an error when the directory is inside the repository, is a link, belongs to another user, or gives group or other users any access (kapi 1.3 and earlier keep the parse cache in the checkout, at `.kapi/work/cache/docs`).
 
 Cache nothing else of kapi's state. The project store holds the targets a run produced, and a restored copy changes what `kapi status`, `kapi check --ship` and `kapi up` report.
 
@@ -338,7 +338,7 @@ Cache nothing else of kapi's state. The project store holds the targets a run pr
 |---|---|---|
 | `command` | `up` | Kapi subcommand to execute |
 | `args` | | Additional arguments |
-| `project` | | Path to the `kapi.yaml` recipe (`-p` flag) |
+| `project` | | Path to `kapi.yaml` (`-p` flag) |
 | `plan` | `false` | With `command: up`: a dry run reporting pending work, content-memory leverage and a token estimate; no writes, no provider calls |
 | `fail-on-parked` | `false` | With `command: up`, fail the workflow when the run parks instead of reporting partial progress |
 | `fail-on-still-running` | `false` | With `command: up`, fail the workflow when kapi stopped watching the server run before it ended, instead of reporting what had landed |
